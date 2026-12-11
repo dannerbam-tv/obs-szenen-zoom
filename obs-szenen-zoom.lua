@@ -21,6 +21,9 @@ local bit = require("bit")
 local NUM_TARGETS = 5
 local NUM_PRESETS = 8
 local VALUE_KEYS = { "zoom", "sx", "sy", "rot", "x", "y", "tx", "ty", "fov" }
+-- Masken-Werte: Kürzel im Skript -> Einstellung im Shader
+local MASK_KEYS = { mw = "mask_w", mh = "mask_h", mx = "mask_x", my = "mask_y", mr = "radius" }
+local MASK_DEFAULTS = { mw = 100, mh = 100, mx = 0, my = 0, mr = 40 }
 local FILTER_ID = "shader_filter"                  -- Plugin "Shader Filter" (obs-shaderfilter)
 local FILTER_NAME = "Szenen-Zoom Effekt"
 local OLD_FILTER_NAME = "Perspektive (Szenen-Zoom)"  -- alter Lua-Filter, wird entfernt
@@ -343,6 +346,32 @@ local function read_perspective(tg, t)
     obs.obs_source_release(f)
 end
 
+-- Aktuelle Maske aus dem Effekt-Filter lesen (ohne Filter: Standardwerte, aus)
+local function read_mask(tg)
+    local m = { on_end = false }
+    for k, v in pairs(MASK_DEFAULTS) do m[k] = v end
+    local f = find_filter(tg)
+    if f == nil then return m end
+    local d = obs.obs_source_get_settings(f)
+    for k, key in pairs(MASK_KEYS) do m[k] = obs.obs_data_get_double(d, key) end
+    m.on_end = obs.obs_data_get_bool(d, "mask_on")
+    obs.obs_data_release(d)
+    obs.obs_source_release(f)
+    return m
+end
+
+-- Maske in den Effekt-Filter schreiben (Filter muss schon existieren)
+local function write_mask(tg, m, on)
+    local f = find_filter(tg)
+    if f == nil then return end
+    local d = obs.obs_data_create()
+    for k, key in pairs(MASK_KEYS) do obs.obs_data_set_double(d, key, m[k]) end
+    obs.obs_data_set_bool(d, "mask_on", on)
+    obs.obs_source_update(f, d)
+    obs.obs_data_release(d)
+    obs.obs_source_release(f)
+end
+
 ----------------------------------------------------------------------------
 -- Zugriff auf das Szenen-Element
 ----------------------------------------------------------------------------
@@ -471,6 +500,17 @@ local function tick()
             end
             st.current = t
             local ok, err = pcall(apply, st.target, t, true)
+            if ok and anim.mask ~= nil then
+                local m = {}
+                for k in pairs(MASK_KEYS) do
+                    m[k] = anim.mask.from[k] + (anim.mask.to[k] - anim.mask.from[k]) * e
+                end
+                st.cur_mask = m
+                -- Während der Animation sichtbar, am Ende gewünschter Zustand
+                local on = true
+                if p >= 1 then on = anim.mask.to.on_end end
+                ok, err = pcall(write_mask, st.target, m, on)
+            end
             if not ok then
                 obs.script_log(obs.LOG_WARNING, "Szenen-Zoom: Animation abgebrochen: " .. tostring(err))
                 st.anim = nil
@@ -504,19 +544,27 @@ local function live_state(st)
     return read_transform(st.target) or copy(st.current)
 end
 
-local function animate_to(st, target, dur)
+-- mask (optional): Ziel-Maske { mw, mh, mx, my, mr, on_end }
+local function animate_to(st, target, dur, mask)
+    -- Effekt-Filter vorab anlegen (nicht im Animations-Timer)
+    if mask ~= nil or (target.tx or 0) ~= 0 or (target.ty or 0) ~= 0 then
+        local f = ensure_filter(st.target)
+        if f ~= nil then obs.obs_source_release(f) end
+    end
+    local mask_anim = nil
+    if mask ~= nil then
+        local from = (st.anim ~= nil and st.anim.mask ~= nil and st.cur_mask) or read_mask(st.target)
+        mask_anim = { from = from, to = mask }
+    end
     if dur <= 0 then
         st.anim = nil
         st.current = copy(target)
         apply(st.target, st.current)
+        if mask ~= nil then write_mask(st.target, mask, mask.on_end) end
         return
     end
-    -- Effekt-Filter vorab anlegen (nicht im Animations-Timer)
-    if (target.tx or 0) ~= 0 or (target.ty or 0) ~= 0 then
-        local f = ensure_filter(st.target)
-        if f ~= nil then obs.obs_source_release(f) end
-    end
-    st.anim = { from = live_state(st), to = copy(target), start = obs.os_gettime_ns(), dur = dur }
+    st.anim = { from = live_state(st), to = copy(target), start = obs.os_gettime_ns(), dur = dur,
+                mask = mask_anim }
     if not timer_running then
         timer_running = true
         obs.timer_add(tick, 16)
@@ -546,10 +594,18 @@ local function preset_on(st, n)
     if p == nil then return end
     if S.toggle and st.active_preset == n then
         st.active_preset = nil
-        animate_to(st, reset_state(), p.dur)
+        animate_to(st, reset_state(), p.dur, st.mask_before)
+        st.mask_before = nil
     else
         st.active_preset = n
-        animate_to(st, p, p.dur)
+        local m = nil
+        if p.mask_use then
+            -- Maske vor dem ersten Masken-Preset merken, um sie später wiederherzustellen
+            if st.mask_before == nil then st.mask_before = read_mask(st.target) end
+            m = { on_end = true }
+            for k in pairs(MASK_KEYS) do m[k] = p[k] end
+        end
+        animate_to(st, p, p.dur, m)
     end
 end
 
@@ -559,7 +615,8 @@ end
 
 local function reset_on(st)
     st.active_preset = nil
-    animate_to(st, reset_state(), S.duration)
+    animate_to(st, reset_state(), S.duration, st.mask_before)
+    st.mask_before = nil
 end
 
 local function go_reset()
@@ -639,12 +696,18 @@ local function capture(i, j)
     obs.obs_data_set_double(my_settings, pk(i, j, "tx"), t.tx)
     obs.obs_data_set_double(my_settings, pk(i, j, "ty"), t.ty)
     obs.obs_data_set_double(my_settings, pk(i, j, "fov"), t.fov)
+    local m = read_mask(tg)
+    obs.obs_data_set_bool(my_settings, pk(i, j, "mask_use"), m.on_end)
+    if m.on_end then
+        for k in pairs(MASK_KEYS) do obs.obs_data_set_double(my_settings, pk(i, j, k), m[k]) end
+    end
     script_update(my_settings)
 
     local st = get_state(targets[i])
     st.anim = nil
     st.current = t
     st.active_preset = j
+    st.mask_before = nil
     apply(targets[i], t) -- auf Mitte-Ausrichtung umstellen, sieht identisch aus
     return true          -- Eigenschaften-Fenster neu anzeigen
 end
@@ -693,6 +756,11 @@ function script_defaults(settings)
             obs.obs_data_set_default_double(settings, pk(i, j, "tx"), 0)
             obs.obs_data_set_default_double(settings, pk(i, j, "ty"), 0)
             obs.obs_data_set_default_double(settings, pk(i, j, "fov"), 60)
+            obs.obs_data_set_default_bool(settings, pk(i, j, "mask_use"), false)
+            for k, v in pairs(MASK_DEFAULTS) do
+                obs.obs_data_set_default_double(settings, pk(i, j, k), v)
+            end
+            obs.obs_data_set_default_bool(settings, pk(i, j, "open"), false)
         end
     end
 end
@@ -729,7 +797,11 @@ function script_update(settings)
                 tx   = obs.obs_data_get_double(settings, pk(i, j, "tx")),
                 ty   = obs.obs_data_get_double(settings, pk(i, j, "ty")),
                 fov  = obs.obs_data_get_double(settings, pk(i, j, "fov")),
+                mask_use = obs.obs_data_get_bool(settings, pk(i, j, "mask_use")),
             }
+            for k in pairs(MASK_KEYS) do
+                tg.presets[j][k] = obs.obs_data_get_double(settings, pk(i, j, k))
+            end
         end
         targets[i] = tg
     end
@@ -740,8 +812,11 @@ local function update_visibility(props, settings)
     local sel = obs.obs_data_get_int(settings, "edit_target")
     for i = 1, NUM_TARGETS do
         obs.obs_property_set_visible(obs.obs_properties_get(props, "t" .. i .. "_group"), i == sel)
+        obs.obs_property_set_visible(obs.obs_properties_get(props, "t" .. i .. "_fold"), i == sel)
         for j = 1, NUM_PRESETS do
-            obs.obs_property_set_visible(obs.obs_properties_get(props, pk(i, j, "group")), i == sel)
+            local open = obs.obs_data_get_bool(settings, pk(i, j, "open"))
+            obs.obs_property_set_visible(obs.obs_properties_get(props, pk(i, j, "open")), i == sel)
+            obs.obs_property_set_visible(obs.obs_properties_get(props, pk(i, j, "group")), i == sel and open)
         end
     end
 end
@@ -820,7 +895,26 @@ function script_properties()
             end)
         obs.obs_properties_add_group(props, "t" .. i .. "_group", "Ziel " .. i, obs.OBS_GROUP_NORMAL, tgrp)
 
+        -- Alle Presets dieses Ziels auf-/zuklappen
+        local fold = obs.obs_properties_create()
+        local function set_all(open)
+            return function(p)
+                if my_settings == nil then return false end
+                for j = 1, NUM_PRESETS do obs.obs_data_set_bool(my_settings, pk(i, j, "open"), open) end
+                update_visibility(p, my_settings)
+                return true
+            end
+        end
+        obs.obs_properties_add_button(fold, "t" .. i .. "_open_all", "▼ Alle Presets aufklappen", set_all(true))
+        obs.obs_properties_add_button(fold, "t" .. i .. "_close_all", "▲ Alle Presets zuklappen", set_all(false))
+        obs.obs_properties_add_group(props, "t" .. i .. "_fold", "Presets von Ziel " .. i, obs.OBS_GROUP_NORMAL, fold)
+
         for j = 1, NUM_PRESETS do
+            local op = obs.obs_properties_add_bool(props, pk(i, j, "open"), "▸ Preset " .. j .. " aufklappen")
+            obs.obs_property_set_modified_callback(op, function(p, _, settings)
+                update_visibility(p, settings)
+                return true
+            end)
             local pg = obs.obs_properties_create()
             obs.obs_properties_add_button(pg, pk(i, j, "capture"), "📍 Aktuelle Ansicht übernehmen",
                 function() return capture(i, j) end)
@@ -835,6 +929,12 @@ function script_properties()
             obs.obs_properties_add_float_slider(pg, pk(i, j, "tx"), "Perspektive kippen oben/unten (°)", -85, 85, 0.5)
             obs.obs_properties_add_float_slider(pg, pk(i, j, "ty"), "Perspektive kippen links/rechts (°)", -85, 85, 0.5)
             obs.obs_properties_add_float_slider(pg, pk(i, j, "fov"), "Perspektive-Stärke (Blickwinkel °)", 5, 150, 1)
+            obs.obs_properties_add_bool(pg, pk(i, j, "mask_use"), "Maske in diesem Preset ändern")
+            obs.obs_properties_add_float_slider(pg, pk(i, j, "mw"), "Masken-Breite (%)", 1, 100, 0.5)
+            obs.obs_properties_add_float_slider(pg, pk(i, j, "mh"), "Masken-Höhe (%)", 1, 100, 0.5)
+            obs.obs_properties_add_float_slider(pg, pk(i, j, "mx"), "Maske verschieben X (%)", -50, 50, 0.5)
+            obs.obs_properties_add_float_slider(pg, pk(i, j, "my"), "Maske verschieben Y (%)", -50, 50, 0.5)
+            obs.obs_properties_add_float_slider(pg, pk(i, j, "mr"), "Eckenradius (px)", 0, 1000, 1)
             obs.obs_properties_add_int(pg, pk(i, j, "dur"), "Dauer (ms)", 0, 10000, 50)
             obs.obs_properties_add_button(pg, pk(i, j, "test"), "▶ Preset " .. j .. " testen",
                 function()
